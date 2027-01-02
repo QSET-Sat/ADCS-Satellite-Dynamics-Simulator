@@ -4,14 +4,14 @@ All positions and tensors use body axes B; the origin is the rigid bus COM.
 This module computes static mass-property snapshots, **not** deployment
 kinematics, flexible-body angular momentum, or the bus's rigid-body inertia.
 
-The remaining wound tether is approximated by a *uniform annulus of fixed
-geometry* and decreasing mass.  Actual winding-layer geometry requires
+The remaining winding uses a fixed annulus or a scaled CAD distribution
+with decreasing mass.  Actual winding-layer geometry requires
 flight-specific spool dimensions/winding information and is not inferred.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Sequence, Tuple
+from typing import Sequence, Tuple, Union
 
 import numpy as np
 
@@ -105,7 +105,7 @@ class WoundTetherGeometry:
         object.__setattr__(self, "r_outer_m", ro)
         object.__setattr__(self, "width_m", w)
         axis = _vec3(self.axis_B, "axis_B")
-        if np.linalg.norm(axis) < 1e-12:
+        if not np.isfinite(np.linalg.norm(axis)) or np.linalg.norm(axis) < 1e-12:
             raise ValueError("axis_B must be nonzero.")
         object.__setattr__(self, "axis_B", axis)
         object.__setattr__(self, "com_B", _vec3(self.com_B, "com_B"))
@@ -162,7 +162,11 @@ def assemble_mass_properties(components: Sequence[MassComponent]) -> AssemblyMas
         (c.inertia_com_B + parallel_axis_shift(c.mass_kg, c.com_B) for c in components),
         np.zeros((3, 3)),
     )
-    inertia_com = inertia_bus - parallel_axis_shift(mass, com)
+    # Avoid subtractive cancellation for long, tip-heavy tethers.
+    inertia_com = sum(
+        (c.inertia_com_B + parallel_axis_shift(c.mass_kg, c.com_B - com) for c in components),
+        np.zeros((3, 3)),
+    )
     # Roundoff at long tether lengths can leave ~eps asymmetric entries.
     inertia_com = 0.5 * (inertia_com + inertia_com.T)
     inertia_bus = 0.5 * (inertia_bus + inertia_bus.T)
@@ -182,23 +186,30 @@ class MissionMassModel:
     zero-radius rod. For a bent tether, it is a chain of uniform straight rods.
     """
 
-    bus: BusParams
+    bus: Union[BusParams, MassComponent]
     spool_hardware: MassComponent
     tether: TetherParams
     end_mass: PointMassParams
-    wound_geometry: WoundTetherGeometry
+    wound_geometry: Union[WoundTetherGeometry, MassComponent]
     end_stowed_B: np.ndarray
     other_fixed: Tuple[MassComponent, ...] = field(default_factory=tuple)
 
     def __post_init__(self):
-        if not isinstance(self.bus, BusParams) or not isinstance(self.tether, TetherParams):
-            raise TypeError("bus and tether must use BusParams and TetherParams.")
+        if not isinstance(self.bus, (BusParams, MassComponent)) or not isinstance(self.tether, TetherParams):
+            raise TypeError("Expected a box or rigid bus and TetherParams.")
+        if isinstance(self.bus, MassComponent):
+            if self.bus.name != "bus" or np.any(self.bus.com_B != 0):
+                raise ValueError("A rigid bus must be named bus and centered at the origin.")
         if not isinstance(self.end_mass, PointMassParams):
             raise TypeError("end_mass must use PointMassParams.")
-        if not isinstance(self.spool_hardware, MassComponent) or not isinstance(self.wound_geometry, WoundTetherGeometry):
+        if not isinstance(self.spool_hardware, MassComponent) or not isinstance(self.wound_geometry, (WoundTetherGeometry, MassComponent)):
             raise TypeError("spool_hardware and wound_geometry must be their respective types.")
-        if self.tether.mass <= 0 or self.end_mass.mass <= 0:
-            raise ValueError("An M2 mission model requires positive tether and end masses.")
+        if self.tether.mass <= 0 or self.end_mass.mass < 0:
+            raise ValueError("Tether mass must be positive and tip mass nonnegative.")
+        if isinstance(self.wound_geometry, MassComponent):
+            if self.wound_geometry.name != "wound_tether" or not np.isclose(
+                    self.wound_geometry.mass_kg, self.tether.mass, rtol=1e-12, atol=0):
+                raise ValueError("CAD wound mass must match the full tether mass.")
         object.__setattr__(self, "end_stowed_B", _vec3(self.end_stowed_B, "end_stowed_B"))
         others = tuple(self.other_fixed)
         if not all(isinstance(c, MassComponent) for c in others):
@@ -213,10 +224,13 @@ class MissionMassModel:
 
     @property
     def total_mass_kg(self) -> float:
-        return (self.bus.mass + self.spool_hardware.mass_kg + self.tether.mass
+        bus_mass = self.bus.mass_kg if isinstance(self.bus, MassComponent) else self.bus.mass
+        return (bus_mass + self.spool_hardware.mass_kg + self.tether.mass
                 + self.end_mass.mass + sum(c.mass_kg for c in self.other_fixed))
 
     def _fixed(self) -> list:
+        if isinstance(self.bus, MassComponent):
+            return [self.bus, self.spool_hardware, *self.other_fixed]
         bus = MassComponent("bus", self.bus.mass, [0., 0., 0.],
                             box_inertia_about_com(self.bus.mass, self.bus.a, self.bus.b, self.bus.c))
         return [bus, self.spool_hardware, *self.other_fixed]
@@ -226,6 +240,9 @@ class MissionMassModel:
         if mass <= 0:
             return []
         g = self.wound_geometry
+        if isinstance(g, MassComponent):
+            # Fixed spatial distribution, uniformly reduced as material pays out.
+            return [MassComponent("wound_tether", mass, g.com_B, (1.0 - fraction) * g.inertia_com_B)]
         inertia = annular_cylinder_inertia_about_com(mass, g.r_inner_m, g.r_outer_m, g.width_m, g.axis_B)
         return [MassComponent("wound_tether", mass, g.com_B, inertia)]
 
@@ -246,7 +263,7 @@ class MissionMassModel:
         f = _fraction(fraction)
         direction = _vec3(direction_B, "direction_B")
         norm = np.linalg.norm(direction)
-        if norm <= 1e-12:
+        if not np.isfinite(norm) or norm <= 1e-12:
             raise ValueError("direction_B cannot be zero.")
         direction = direction / norm
         components = self._fixed() + self._wound(f)
@@ -258,7 +275,8 @@ class MissionMassModel:
             end_pos = self.tether.attach_B + L * direction
         else:
             end_pos = self.end_stowed_B
-        components.append(MassComponent.point_mass("end_mass", self.end_mass.mass, end_pos))
+        if self.end_mass.mass > 0:
+            components.append(MassComponent.point_mass("end_mass", self.end_mass.mass, end_pos))
         return self._completed(components)
 
     def bent(self, fraction: float, nodes_B, reference_lengths_m=None) -> AssemblyMassResult:
@@ -296,7 +314,8 @@ class MissionMassModel:
             inertia_com = (slender_rod_inertia_about_com(m, L, delta / L)
                            if L > 0 else np.zeros((3, 3)))
             components.append(MassComponent(f"deployed_tether_segment_{i:04d}", m, center, inertia_com))
-        components.append(MassComponent.point_mass("end_mass", self.end_mass.mass, r[-1]))
+        if self.end_mass.mass > 0:
+            components.append(MassComponent.point_mass("end_mass", self.end_mass.mass, r[-1]))
         return self._completed(components)
 
 
