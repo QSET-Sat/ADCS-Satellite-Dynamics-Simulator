@@ -88,12 +88,17 @@ def validate_model_config(raw: Any) -> dict:
     _check_keys(raw, {"bus", "spool_hardware", "tether", "end_mass", "wound_geometry"},
                 {"other_fixed"}, "model")
     bus = raw["bus"]
-    _check_keys(bus, {"mass_kg", "dimensions_m"}, set(), "model.bus")
-    finite_number(bus["mass_kg"], "bus.mass_kg", positive=True)
-    if not isinstance(bus["dimensions_m"], list) or len(bus["dimensions_m"]) != 3:
-        raise ValueError("bus.dimensions_m must be a three-number list")
-    for x in bus["dimensions_m"]:
-        finite_number(x, "bus.dimensions_m", positive=True)
+    if "inertia_com_B_kgm2" in bus:
+        _check_keys(bus, {"mass_kg", "inertia_com_B_kgm2"}, set(), "model.bus")
+        finite_number(bus["mass_kg"], "bus.mass_kg", positive=True)
+        _tensor(bus["inertia_com_B_kgm2"], "bus inertia")
+    else:
+        _check_keys(bus, {"mass_kg", "dimensions_m"}, set(), "model.bus")
+        finite_number(bus["mass_kg"], "bus.mass_kg", positive=True)
+        if not isinstance(bus["dimensions_m"], list) or len(bus["dimensions_m"]) != 3:
+            raise ValueError("bus.dimensions_m must be a three-number list")
+        for x in bus["dimensions_m"]:
+            finite_number(x, "bus.dimensions_m", positive=True)
     _component(raw["spool_hardware"], "model.spool_hardware", fixed_name="spool_hardware")
     tether = raw["tether"]
     _check_keys(tether, {"length_m", "linear_density_kg_per_m", "attach_B_m"}, set(), "model.tether")
@@ -103,15 +108,18 @@ def validate_model_config(raw: Any) -> dict:
     _vector(tether["attach_B_m"], "tether.attach_B_m")
     end = raw["end_mass"]
     _check_keys(end, {"mass_kg", "stowed_B_m"}, set(), "model.end_mass")
-    finite_number(end["mass_kg"], "end_mass.mass_kg", positive=True)
+    finite_number(end["mass_kg"], "end_mass.mass_kg", nonnegative=True)
     _vector(end["stowed_B_m"], "end_mass.stowed_B_m")
     wound = raw["wound_geometry"]
-    _check_keys(wound, {"r_inner_m", "r_outer_m", "width_m", "axis_B", "com_B_m"}, set(), "model.wound_geometry")
-    finite_number(wound["r_inner_m"], "wound_geometry.r_inner_m", nonnegative=True)
-    finite_number(wound["r_outer_m"], "wound_geometry.r_outer_m", positive=True)
-    finite_number(wound["width_m"], "wound_geometry.width_m", positive=True)
-    _vector(wound["axis_B"], "wound_geometry.axis_B")
-    _vector(wound["com_B_m"], "wound_geometry.com_B_m")
+    if "inertia_com_B_kgm2" in wound:
+        _component(wound, "model.wound_geometry", fixed_name="wound_tether")
+    else:
+        _check_keys(wound, {"r_inner_m", "r_outer_m", "width_m", "axis_B", "com_B_m"}, set(), "model.wound_geometry")
+        finite_number(wound["r_inner_m"], "wound_geometry.r_inner_m", nonnegative=True)
+        finite_number(wound["r_outer_m"], "wound_geometry.r_outer_m", positive=True)
+        finite_number(wound["width_m"], "wound_geometry.width_m", positive=True)
+        _vector(wound["axis_B"], "wound_geometry.axis_B")
+        _vector(wound["com_B_m"], "wound_geometry.com_B_m")
     others = raw.get("other_fixed", [])
     if not isinstance(others, list):
         raise ValueError("model.other_fixed must be a list")
@@ -125,11 +133,17 @@ def validate_model_config(raw: Any) -> dict:
 def build_mission_model(raw: Mapping[str, Any]) -> MissionMassModel:
     """Instantiate the existing M2 engine; it remains the only physics source."""
     b, s, t, e, g = (raw[x] for x in ("bus", "spool_hardware", "tether", "end_mass", "wound_geometry"))
-    bus = BusParams(b["mass_kg"], *b["dimensions_m"])
+    if "dimensions_m" in b:
+        bus = BusParams(b["mass_kg"], *b["dimensions_m"])
+    else:
+        bus = MassComponent("bus", b["mass_kg"], np.zeros(3), b["inertia_com_B_kgm2"])
     spool = _component(s, "spool_hardware", fixed_name="spool_hardware")
     tether = TetherParams(t["length_m"], t["length_m"] * t["linear_density_kg_per_m"], t["attach_B_m"])
     end = PointMassParams(e["mass_kg"])
-    geom = WoundTetherGeometry(g["r_inner_m"], g["r_outer_m"], g["width_m"], g["axis_B"], g["com_B_m"])
+    if "inertia_com_B_kgm2" in g:
+        geom = _component(g, "model.wound_geometry", fixed_name="wound_tether")
+    else:
+        geom = WoundTetherGeometry(g["r_inner_m"], g["r_outer_m"], g["width_m"], g["axis_B"], g["com_B_m"])
     others = tuple(_component(item, "other_fixed") for item in raw.get("other_fixed", []))
     return MissionMassModel(bus, spool, tether, end, geom, e["stowed_B_m"], others)
 

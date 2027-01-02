@@ -49,6 +49,8 @@ def _make_overridden_model(model: dict, overrides: dict) -> dict:
         if path not in DESIGN_AXES:
             raise ValueError("Unsupported design axis: {}".format(path))
         section, field = path.split(".", 1)
+        if "inertia_com_B_kgm2" in out["bus"] and section in ("bus", "spool_hardware"):
+            raise ValueError("Rebuild CAD properties before changing fixed hardware mass.")
         out[section][field] = finite_number(value, path)
     return validate_model_config(out)
 
@@ -94,6 +96,8 @@ def run_sweeps(scenario: Scenario, max_cases: int = MAX_CASES_DEFAULT) -> List[d
             fractions = _fractions(sweep["fractions"])
             direction = _direction(sweep.get("direction_B", [0, 0, -1]))
             mission = build_mission_model(scenario.model)
+            if len(records) + len(fractions) > max_cases:
+                raise ValueError("Too many cases (limit {})".format(max_cases))
             for fraction in fractions:
                 r = mission.straight(fraction, direction)
                 records.append(_case(sid, kind, serial, scenario.model, fraction, r, {},
@@ -137,6 +141,8 @@ def run_sweeps(scenario: Scenario, max_cases: int = MAX_CASES_DEFAULT) -> List[d
                 raise ValueError("{} cases must be a nonempty array".format(sid))
             mission = build_mission_model(scenario.model)
             seen = set()
+            if len(records) + len(cases) > max_cases:
+                raise ValueError("Too many cases (limit {})".format(max_cases))
             for c in cases:
                 _check_keys(c, {"id", "fraction", "nodes_B_m"}, {"reference_lengths_m"}, sid+".case")
                 gid = c["id"]
@@ -221,7 +227,7 @@ def save_results(scenario: Scenario, cases: List[dict], output_dir: Any) -> tupl
         "reference_frame": "body axes B, origin at rigid bus COM",
         "physical_scope": "static mass-properties snapshots; no deployment dynamics or drag",
         "limitations": [
-            "Fixed annular shape with decreasing mass approximates wound tether",
+            "The wound distribution retains its shape as its mass decreases",
             "At zero deployment the stowed tip location may differ discontinuously from paid-out position",
             "Cable segments are slender, zero-radius rods; end mass is a point mass",
             "Provenance status is declared by input author and not independently verified",
